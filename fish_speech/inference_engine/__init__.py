@@ -4,6 +4,7 @@ from typing import Generator
 
 import numpy as np
 import torch
+import torchaudio
 from loguru import logger
 
 from fish_speech.inference_engine.reference_loader import ReferenceLoader
@@ -49,6 +50,7 @@ class TTSInferenceEngine(ReferenceLoader, VQManager):
         prompt_tokens, prompt_texts = [], []
         # Load the reference audio and text based on id or hash
         if ref_id is not None:
+            logger.info("load_by_id", ref_id, req.use_memory_cache)
             prompt_tokens, prompt_texts = self.load_by_id(ref_id, req.use_memory_cache)
 
         elif req.references:
@@ -61,6 +63,7 @@ class TTSInferenceEngine(ReferenceLoader, VQManager):
             set_seed(req.seed)
             logger.warning(f"set seed: {req.seed}")
 
+        logger.info("send llama request")
         # Get the symbolic tokens from the LLAMA model
         response_queue = self.send_Llama_request(req, prompt_tokens, prompt_texts)
 
@@ -85,8 +88,10 @@ class TTSInferenceEngine(ReferenceLoader, VQManager):
 
         while True:
             # Get the response from the LLAMA model
+            logger.info("get from queue...")
             wrapped_result: WrappedGenerateResponse = response_queue.get()
             if wrapped_result.status == "error":
+                logger.info("error...")
                 yield InferenceResult(
                     code="error",
                     audio=None,
@@ -106,12 +111,16 @@ class TTSInferenceEngine(ReferenceLoader, VQManager):
 
             result: GenerateResponse = wrapped_result.response
             if result.action != "next":
+                logger.info("get audio segment...")
                 segment = self.get_audio_segment(result)
-
+                audio_tensor = torch.tensor(segment).unsqueeze(0)
+                new_audio = torchaudio.functional.resample(
+                    audio_tensor, sample_rate, 16000
+                )
                 if req.streaming:  # Used only by the API server
                     yield InferenceResult(
                         code="segment",
-                        audio=(sample_rate, segment),
+                        audio=(sample_rate, new_audio[0].numpy()),
                         error=None,
                     )
                 segments.append(segment)
@@ -133,9 +142,15 @@ class TTSInferenceEngine(ReferenceLoader, VQManager):
         else:
             # Streaming or not, return the final audio
             audio = np.concatenate(segments, axis=0)
+            audio_tensor = torch.tensor(audio).unsqueeze(0)
+            logger.info("return audio")
+            logger.info(audio.shape)
+            new_audio = torchaudio.functional.resample(
+                audio_tensor, sample_rate, 16000
+            )
             yield InferenceResult(
                 code="final",
-                audio=(sample_rate, audio),
+                audio=(sample_rate, new_audio[0].numpy()),
                 error=None,
             )
 
